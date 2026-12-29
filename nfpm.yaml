@@ -1,0 +1,24 @@
+name: each
+arch: "${NFPM_ARCH}"
+platform: linux
+version: "${NFPM_VERSION}"
+section: utils
+priority: optional
+maintainer: Mintori09
+description: Run a shell command for each item from stdin with rich placeholders
+homepage: https://github.com/min-utils/each
+license: MIT
+
+contents:
+  - src: "${NFPM_BIN}"
+    dst: /usr/bin/each
+    file_info:
+      mode: 0755
+  - src: LICENSE
+    dst: /usr/share/licenses/each/LICENSE
+    file_info:
+      mode: 0644
+  - src: README.md
+    dst: /usr/share/doc/each/README.md
+    file_info:
+      mode: 0644

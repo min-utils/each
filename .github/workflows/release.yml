@@ -18,8 +18,12 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+            nfpm_arch: amd64
+            nfpm_dl_arch: x86_64
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+            nfpm_arch: arm64
+            nfpm_dl_arch: arm64
           - target: x86_64-apple-darwin
             os: macos-15-intel
           - target: aarch64-apple-darwin
@@ -52,6 +56,25 @@ jobs:
           fi
           echo "ARCHIVE=${ARCHIVE}" >> "${GITHUB_ENV}"
 
+      - name: Build Linux packages (deb, rpm, archlinux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          NFPM_VERSION_TAG: "v2.49.2"
+          NFPM_ARCH: ${{ matrix.nfpm_arch }}
+          NFPM_BIN: target/${{ matrix.target }}/release/each
+        run: |
+          NFPM_VER="${NFPM_VERSION_TAG#v}"
+          export NFPM_VERSION="${GITHUB_REF_NAME#v}"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/${NFPM_VERSION_TAG}/nfpm_${NFPM_VER}_Linux_${{ matrix.nfpm_dl_arch }}.tar.gz" | tar -xz -C /tmp nfpm
+          mkdir -p dist
+          for pkg in deb rpm archlinux; do
+            /tmp/nfpm pkg --config nfpm.yaml --packager "${pkg}" --target dist/
+          done
+          for f in dist/*; do
+            sha256sum "${f}" > "${f}.sha256"
+          done
+
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -59,3 +82,4 @@ jobs:
           files: |
             ${{ env.ARCHIVE }}
             ${{ env.ARCHIVE }}.sha256
+            dist/*
