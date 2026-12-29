@@ -12,11 +12,11 @@ use std::time::Duration;
 
 use colored::Colorize;
 
-use crate::cli::Opts;
+use crate::cli::{Opts, ShellMode};
 use crate::input::Item;
 use crate::render::{CompiledTemplate, RenderContext};
 
-use self::process::{run_child, ChildError, ProcessTracker};
+use self::process::{run_child, template_needs_shell, ChildError, ProcessTracker};
 use self::signal::{interrupted_exit_code, is_interrupted, with_signal_monitor};
 use self::tty::{confirm, Confirm};
 
@@ -67,6 +67,60 @@ fn next_stream_item(
     }
 }
 
+struct Progress {
+    done: AtomicUsize,
+    failed: AtomicUsize,
+    total: Option<usize>,
+    enabled: bool,
+}
+
+impl Progress {
+    fn new(enabled: bool, total: Option<usize>) -> Self {
+        Self {
+            done: AtomicUsize::new(0),
+            failed: AtomicUsize::new(0),
+            total,
+            enabled,
+        }
+    }
+
+    fn record(&self, ok: bool) {
+        if !self.enabled {
+            return;
+        }
+        let done = self.done.fetch_add(1, Ordering::SeqCst) + 1;
+        let failed = if ok {
+            self.failed.load(Ordering::SeqCst)
+        } else {
+            self.failed.fetch_add(1, Ordering::SeqCst) + 1
+        };
+        let stderr = io::stderr();
+        let mut lock = stderr.lock();
+        let suffix = if failed > 0 {
+            format!(" ({failed} failed)")
+        } else {
+            String::new()
+        };
+        let _ = match self.total {
+            Some(total) => write!(lock, "\r[{done}/{total}]{suffix}"),
+            None => write!(lock, "\r[{done}]{suffix}"),
+        };
+        let _ = lock.flush();
+    }
+
+    fn finish(&self) {
+        if !self.enabled {
+            return;
+        }
+        if self.done.load(Ordering::SeqCst) > 0 {
+            let stderr = io::stderr();
+            let mut lock = stderr.lock();
+            let _ = writeln!(lock);
+            let _ = lock.flush();
+        }
+    }
+}
+
 fn log_cmd(prefix: &str, cmd: &str) {
     eprintln!(
         "{} {}",
@@ -93,6 +147,7 @@ fn print_command(cmd: &str) -> StepOutcome {
 enum StepOutcome {
     Ok,
     Failed(i32),
+    FailFast(i32),
     Skipped,
     Exit(i32),
 }
@@ -106,7 +161,15 @@ fn record_step(outcome: StepOutcome, first_error: &mut Option<i32>) -> Option<i3
             }
             None
         }
-        StepOutcome::Exit(code) => Some(code),
+        StepOutcome::FailFast(code) | StepOutcome::Exit(code) => Some(code),
+    }
+}
+
+fn resolve_use_shell(opts: &Opts) -> bool {
+    match opts.shell_mode() {
+        ShellMode::Shell => true,
+        ShellMode::NoShell => false,
+        ShellMode::Auto => template_needs_shell(&opts.command_string()),
     }
 }
 
@@ -116,6 +179,7 @@ fn execute_command(
     fail_label: &str,
     opts: &Opts,
     tracker: &ProcessTracker,
+    use_shell: bool,
 ) -> StepOutcome {
     if is_interrupted() {
         return StepOutcome::Exit(interrupted_exit_code());
@@ -136,10 +200,10 @@ fn execute_command(
             Confirm::Abort => return StepOutcome::Exit(interrupted_exit_code()),
         }
     }
-    if !opts.quiet {
+    if !opts.quiet && !opts.progress {
         log_cmd(log_label, cmd);
     }
-    let code = match run_child(cmd, fail_label, 0, tracker, None) {
+    let code = match run_child(cmd, fail_label, 0, tracker, None, use_shell) {
         Ok(c) => c,
         Err(ChildError::Failed(c)) => c,
         Err(ChildError::Aborted) => interrupted_exit_code(),
@@ -150,7 +214,7 @@ fn execute_command(
     if code == 0 {
         StepOutcome::Ok
     } else if opts.fail_fast {
-        StepOutcome::Exit(code)
+        StepOutcome::FailFast(code)
     } else {
         StepOutcome::Failed(code)
     }
@@ -158,7 +222,9 @@ fn execute_command(
 
 pub fn run_sequential(items: &[Item], opts: &Opts, template: &CompiledTemplate) -> i32 {
     let ctx = RenderContext::new(items.len());
-    with_signal_monitor(1, |tracker| {
+    let use_shell = resolve_use_shell(opts);
+    let progress = Progress::new(opts.progress, Some(items.len()));
+    let code = with_signal_monitor(1, |tracker| {
         let mut first_error: Option<i32> = None;
         for item in items {
             if is_interrupted() {
@@ -167,15 +233,21 @@ pub fn run_sequential(items: &[Item], opts: &Opts, template: &CompiledTemplate) 
             let cmd = template.render_command(item, &ctx);
             let log_label = item.number.to_string();
             let fail_label = format!("item #{}", item.number);
-            if let Some(code) = record_step(
-                execute_command(&cmd, &log_label, &fail_label, opts, tracker),
-                &mut first_error,
+            let outcome = execute_command(&cmd, &log_label, &fail_label, opts, tracker, use_shell);
+            if matches!(
+                outcome,
+                StepOutcome::Ok | StepOutcome::Failed(_) | StepOutcome::FailFast(_)
             ) {
+                progress.record(matches!(outcome, StepOutcome::Ok));
+            }
+            if let Some(code) = record_step(outcome, &mut first_error) {
                 return code;
             }
         }
         first_error.unwrap_or(0)
-    })
+    });
+    progress.finish();
+    code
 }
 
 pub fn run_sequential_stream(
@@ -186,7 +258,9 @@ pub fn run_sequential_stream(
     // Pad placeholders are guaranteed absent by the caller, so the total count
     // is irrelevant while streaming.
     let ctx = RenderContext::new(1);
-    with_signal_monitor(1, |tracker| {
+    let use_shell = resolve_use_shell(opts);
+    let progress = Progress::new(opts.progress, None);
+    let code = with_signal_monitor(1, |tracker| {
         let mut first_error: Option<i32> = None;
         let mut next_number = 1usize;
         loop {
@@ -206,15 +280,21 @@ pub fn run_sequential_stream(
             let cmd = template.render_command(&item, &ctx);
             let log_label = item.number.to_string();
             let fail_label = format!("item #{}", item.number);
-            if let Some(code) = record_step(
-                execute_command(&cmd, &log_label, &fail_label, opts, tracker),
-                &mut first_error,
+            let outcome = execute_command(&cmd, &log_label, &fail_label, opts, tracker, use_shell);
+            if matches!(
+                outcome,
+                StepOutcome::Ok | StepOutcome::Failed(_) | StepOutcome::FailFast(_)
             ) {
+                progress.record(matches!(outcome, StepOutcome::Ok));
+            }
+            if let Some(code) = record_step(outcome, &mut first_error) {
                 return code;
             }
         }
         first_error.unwrap_or(0)
-    })
+    });
+    progress.finish();
+    code
 }
 
 pub fn run_batch(
@@ -227,8 +307,11 @@ pub fn run_batch(
         return 0;
     }
     let batch_size = batch_limit.map_or(items.len(), NonZeroUsize::get);
+    let total_batches = items.len().div_ceil(batch_size);
     let ctx = RenderContext::new(items.len());
-    with_signal_monitor(1, |tracker| {
+    let use_shell = resolve_use_shell(opts);
+    let progress = Progress::new(opts.progress, Some(total_batches));
+    let code = with_signal_monitor(1, |tracker| {
         let mut first_error: Option<i32> = None;
         for (chunk_idx, chunk) in items.chunks(batch_size).enumerate() {
             if is_interrupted() {
@@ -239,15 +322,21 @@ pub fn run_batch(
             let cmd = template.render_batch_command(chunk, &ctx);
             let log_label = format!("{start}-{end}");
             let fail_label = format!("items #{start}-{end}");
-            if let Some(code) = record_step(
-                execute_command(&cmd, &log_label, &fail_label, opts, tracker),
-                &mut first_error,
+            let outcome = execute_command(&cmd, &log_label, &fail_label, opts, tracker, use_shell);
+            if matches!(
+                outcome,
+                StepOutcome::Ok | StepOutcome::Failed(_) | StepOutcome::FailFast(_)
             ) {
+                progress.record(matches!(outcome, StepOutcome::Ok));
+            }
+            if let Some(code) = record_step(outcome, &mut first_error) {
                 return code;
             }
         }
         first_error.unwrap_or(0)
-    })
+    });
+    progress.finish();
+    code
 }
 
 struct ParallelState<'a> {
@@ -257,6 +346,8 @@ struct ParallelState<'a> {
     tracker: &'a ProcessTracker,
     aborted: &'a AtomicBool,
     errors: &'a Mutex<Vec<(usize, i32)>>,
+    progress: &'a Progress,
+    use_shell: bool,
 }
 
 impl ParallelState<'_> {
@@ -268,19 +359,30 @@ impl ParallelState<'_> {
         }
 
         let cmd = self.template.render_command(item, self.ctx);
-        if !self.opts.quiet {
+        if !self.opts.quiet && !self.opts.progress {
             log_cmd(&item.number.to_string(), &cmd);
         }
 
         let fail_label = format!("item #{}", item.number);
-        match run_child(&cmd, &fail_label, slot, self.tracker, Some(self.aborted)) {
-            Ok(0) => {}
-            Ok(code) => self.record_error(item.number, code),
+        match run_child(
+            &cmd,
+            &fail_label,
+            slot,
+            self.tracker,
+            Some(self.aborted),
+            self.use_shell,
+        ) {
+            Ok(0) => self.progress.record(true),
+            Ok(code) => {
+                self.progress.record(false);
+                self.record_error(item.number, code);
+            }
             Err(ChildError::Aborted) => {}
             Err(ChildError::Failed(code)) => {
                 if is_interrupted() {
                     self.aborted.store(true, Ordering::SeqCst);
                 } else {
+                    self.progress.record(false);
                     self.record_error(item.number, code);
                 }
             }
@@ -326,13 +428,18 @@ pub fn run_parallel(
 ) -> i32 {
     let ctx = RenderContext::new(items.len());
     if opts.print {
-        for item in items {
-            let cmd = template.render_command(item, &ctx);
-            if let StepOutcome::Exit(code) = print_command(&cmd) {
-                return code;
+        return with_signal_monitor(1, |_| {
+            for item in items {
+                if is_interrupted() {
+                    return interrupted_exit_code();
+                }
+                let cmd = template.render_command(item, &ctx);
+                if let StepOutcome::Exit(code) = print_command(&cmd) {
+                    return code;
+                }
             }
-        }
-        return 0;
+            0
+        });
     }
 
     // Keep the confirmation prompt inside the signal monitor: `confirm` puts the
@@ -372,6 +479,7 @@ pub fn run_parallel(
         let next_idx = AtomicUsize::new(0);
         let aborted = AtomicBool::new(false);
         let errors: Mutex<Vec<(usize, i32)>> = Mutex::new(Vec::new());
+        let progress = Progress::new(opts.progress, Some(filtered.len()));
         let state = ParallelState {
             opts,
             template,
@@ -379,6 +487,8 @@ pub fn run_parallel(
             tracker,
             aborted: &aborted,
             errors: &errors,
+            progress: &progress,
+            use_shell: resolve_use_shell(opts),
         };
         thread::scope(|s| {
             for _ in 0..max_concurrency {
@@ -397,6 +507,7 @@ pub fn run_parallel(
                 });
             }
         });
+        progress.finish();
         if is_interrupted() {
             interrupted_exit_code()
         } else {
@@ -441,6 +552,7 @@ pub fn run_parallel_stream(
     with_signal_monitor(limit.map_or(1, NonZeroUsize::get), |tracker| {
         let aborted = AtomicBool::new(false);
         let errors: Mutex<Vec<(usize, i32)>> = Mutex::new(Vec::new());
+        let progress = Progress::new(opts.progress, None);
         let state = ParallelState {
             opts,
             template,
@@ -448,6 +560,8 @@ pub fn run_parallel_stream(
             tracker,
             aborted: &aborted,
             errors: &errors,
+            progress: &progress,
+            use_shell: resolve_use_shell(opts),
         };
 
         if let Some(workers) = limit.map(NonZeroUsize::get) {
@@ -542,6 +656,8 @@ pub fn run_parallel_stream(
                 }
             });
         }
+
+        progress.finish();
 
         if is_interrupted() {
             interrupted_exit_code()

@@ -11,6 +11,13 @@ pub enum ExecMode {
     Parallel(Option<NonZeroUsize>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellMode {
+    Auto,
+    Shell,
+    NoShell,
+}
+
 const AFTER_HELP: &str = "\
 Placeholders in command:
   {}              Shell-quoted item value
@@ -28,7 +35,10 @@ Placeholders in command:
   {today}         Current date YYYY-MM-DD
 
 Batch mode replaces each placeholder in place with the space-separated values
-for the current chunk; wrap suffixes per item in the command itself.";
+for the current chunk; wrap suffixes per item in the command itself.
+
+Shell completions:
+  each completions <bash|elvish|fish|powershell|zsh>";
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -38,40 +48,52 @@ for the current chunk; wrap suffixes per item in the command itself.";
 )]
 pub struct Opts {
     /// Parse stdin as JSON array
-    #[arg(long, conflicts_with = "split")]
+    #[arg(short = 'j', long, conflicts_with = "split")]
     pub json: bool,
 
     /// Split mode or custom delimiter (line, whitespace, blank, none, tab, backspace, null, newline, space, comma, colon, or literal)
-    #[arg(long, default_value = "line", value_name = "MODE|DELIM")]
+    #[arg(short = 'd', long, default_value = "line", value_name = "MODE|DELIM")]
     pub split: String,
 
     /// Print commands without executing
-    #[arg(long)]
+    #[arg(short = 'p', long)]
     pub print: bool,
 
     /// Prompt [Y/n] before running each command
-    #[arg(long)]
+    #[arg(short = 'a', long)]
     pub accept: bool,
 
     /// Stop on first failure
-    #[arg(long)]
+    #[arg(short = 'f', long)]
     pub fail_fast: bool,
 
     /// Keep empty items
-    #[arg(long)]
+    #[arg(short = 'k', long)]
     pub keep_empty: bool,
 
     /// Run all items as a single command, or N items per command (--batch=N)
-    #[arg(long, value_name = "N", num_args = 0..=1, require_equals = true, default_missing_value = "0", conflicts_with = "parallel")]
+    #[arg(short = 'b', long, value_name = "N", num_args = 0..=1, require_equals = true, default_missing_value = "0", conflicts_with = "parallel")]
     pub batch: Option<usize>,
 
     /// Run all items concurrently, or at most N concurrently (--parallel=N)
-    #[arg(long, value_name = "N", num_args = 0..=1, require_equals = true, default_missing_value = "0")]
+    #[arg(short = 'P', long, value_name = "N", num_args = 0..=1, require_equals = true, default_missing_value = "0")]
     pub parallel: Option<usize>,
 
     /// Hide progress output
-    #[arg(long)]
+    #[arg(short = 'q', long, conflicts_with = "progress")]
     pub quiet: bool,
+
+    /// Show a compact single-line progress indicator on stderr
+    #[arg(long, conflicts_with = "quiet")]
+    pub progress: bool,
+
+    /// Always run commands through sh -c
+    #[arg(short = 's', long, conflicts_with = "no_shell")]
+    pub shell: bool,
+
+    /// Always execute commands directly without sh -c
+    #[arg(short = 'N', long, conflicts_with = "shell")]
+    pub no_shell: bool,
 
     /// Command template to execute
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
@@ -86,6 +108,16 @@ impl Opts {
             ExecMode::Parallel(NonZeroUsize::new(parallel))
         } else {
             ExecMode::Sequential
+        }
+    }
+
+    pub fn shell_mode(&self) -> ShellMode {
+        if self.shell {
+            ShellMode::Shell
+        } else if self.no_shell {
+            ShellMode::NoShell
+        } else {
+            ShellMode::Auto
         }
     }
 
@@ -154,5 +186,20 @@ mod tests {
 
         let multi = Opts::try_parse_from(["each", "mv", "{}", "prefix {stem}.md"]).unwrap();
         assert_eq!(multi.command_string(), "mv {} 'prefix '{stem}.md");
+    }
+
+    #[test]
+    fn cli_7_shell_mode_flags_and_conflict() {
+        let default = Opts::try_parse_from(["each", "echo {}"]).unwrap();
+        assert_eq!(default.shell_mode(), ShellMode::Auto);
+
+        let shell = Opts::try_parse_from(["each", "--shell", "echo {}"]).unwrap();
+        assert_eq!(shell.shell_mode(), ShellMode::Shell);
+
+        let no_shell = Opts::try_parse_from(["each", "--no-shell", "echo {}"]).unwrap();
+        assert_eq!(no_shell.shell_mode(), ShellMode::NoShell);
+
+        let err = Opts::try_parse_from(["each", "--shell", "--no-shell", "echo {}"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
     }
 }

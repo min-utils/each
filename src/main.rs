@@ -2,6 +2,7 @@
 compile_error!("each currently supports Unix-like platforms only");
 
 mod cli;
+mod completions;
 mod exec;
 mod input;
 mod render;
@@ -21,6 +22,14 @@ fn exit_code_from_i32(code: i32) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("completions") {
+        if raw_args.len() == 3 {
+            return exit_code_from_i32(completions::print_completions(&raw_args[2]));
+        }
+        eprintln!("each: usage: each completions <bash|elvish|fish|powershell|zsh>");
+        return ExitCode::from(2);
+    }
     let opts = Opts::parse();
     let template = CompiledTemplate::compile(&opts.command_string());
     let exec_mode = opts.exec_mode();
@@ -53,7 +62,7 @@ fn main() -> ExitCode {
     let values = match parse_stdin(&stdin_text, opts.json, &opts.split, opts.keep_empty) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("{}", e.red());
+            eprintln!("{}", format!("each: {e}").red());
             return ExitCode::from(1);
         }
     };

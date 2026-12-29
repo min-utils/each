@@ -116,10 +116,53 @@ impl ProcessTracker {
     }
 }
 
+pub(crate) fn template_needs_shell(template: &str) -> bool {
+    const SHELL_META: &[char] = &[
+        '|', '&', ';', '<', '>', '$', '`', '*', '?', '[', ']', '(', ')', '~', '\\', '\n',
+    ];
+    if template.contains(SHELL_META) {
+        return true;
+    }
+    let first = template.split_whitespace().next().unwrap_or("");
+    matches!(
+        first,
+        "cd" | "export"
+            | "unset"
+            | "alias"
+            | "eval"
+            | "source"
+            | "."
+            | "printf"
+            | "read"
+            | "set"
+            | "test"
+            | "command"
+            | "type"
+            | "hash"
+            | "ulimit"
+            | "umask"
+            | "exec"
+            | "exit"
+            | "trap"
+            | "wait"
+            | "kill"
+    )
+}
+
 pub(crate) fn shell_command(cmd: &str) -> Command {
     let mut command = Command::new("sh");
     command.arg("-c").arg(cmd).stdin(Stdio::null());
     command
+}
+
+fn direct_command(cmd: &str) -> Result<Command, String> {
+    let args = shlex::split(cmd).ok_or_else(|| "invalid shell quoting in command".to_string())?;
+    let (prog, rest) = args
+        .split_first()
+        .ok_or_else(|| "empty command".to_string())?;
+    let mut command = Command::new(prog);
+    command.args(rest).stdin(Stdio::null());
+    Ok(command)
 }
 
 pub(crate) fn exit_code_from_status(status: &ExitStatus) -> i32 {
@@ -195,19 +238,35 @@ pub(crate) fn run_child(
     slot: usize,
     tracker: &ProcessTracker,
     aborted: Option<&AtomicBool>,
+    use_shell: bool,
 ) -> Result<i32, ChildError> {
     let mut guard = SlotGuard {
         tracker,
         slot,
         pid: None,
     };
-    let mut command = shell_command(cmd);
+    let mut command = if use_shell {
+        shell_command(cmd)
+    } else {
+        match direct_command(cmd) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("{}", format!("each: command failed for {label}: {e}").red());
+                return Err(ChildError::Failed(1));
+            }
+        }
+    };
     command.process_group(0);
     let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{}", format!("each: command failed for {label}: {e}").red());
-            return Err(ChildError::Failed(1));
+            let code = if e.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                1
+            };
+            return Err(ChildError::Failed(code));
         }
     };
     let pid = match i32::try_from(child.id()) {

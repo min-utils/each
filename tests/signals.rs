@@ -4,20 +4,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{binary, run, wait_for_file, TestDir};
-
-fn pid_alive(pid: i32) -> bool {
-    if unsafe { libc::kill(pid, 0) } != 0 {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            return stat.split_whitespace().nth(2) != Some("Z");
-        }
-    }
-    true
-}
+use common::{binary, pid_alive, run, wait_for_file, TestDir};
 
 #[test]
 fn sig_1_sigint_and_sigterm_sequential() {

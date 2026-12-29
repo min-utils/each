@@ -94,10 +94,10 @@ pub fn spawn_delim_stream(
 
 fn named_delimiter(mode: &str) -> &str {
     match mode {
-        "tab" => "\t",
-        "backspace" => "\x08",
-        "null" => "\0",
-        "newline" => "\n",
+        "tab" | r"\t" => "\t",
+        "backspace" | r"\b" => "\x08",
+        "null" | r"\0" => "\0",
+        "newline" | r"\n" => "\n",
         "space" => " ",
         "comma" => ",",
         "colon" => ":",

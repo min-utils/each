@@ -293,3 +293,28 @@ fn sigterm_returns_143_and_cleans_up_child() {
     assert_eq!(out.status.code(), Some(143));
     assert!(started.elapsed() < Duration::from_secs(3));
 }
+
+#[test]
+fn quiet_and_progress_conflict_exit_2() {
+    let out = run(&["--quiet", "--progress", "echo {}"], "a\n");
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn fail_fast_with_progress_records_failure() {
+    let out = run(&["--fail-fast", "--progress", "exit {}"], "2\n3\n");
+    assert_eq!(out.status.code(), Some(2));
+    let err = common::stderr(&out);
+    assert!(err.contains("(1 failed)"), "stderr={err}");
+}
+
+#[test]
+fn completions_usage_and_zsh() {
+    let missing = run(&["completions"], "");
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(common::stderr(&missing).contains("each: usage: each completions"));
+
+    let zsh = run(&["completions", "zsh"], "");
+    assert_eq!(zsh.status.code(), Some(0));
+    assert!(stdout(&zsh).contains("#compdef each"));
+}

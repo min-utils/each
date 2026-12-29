@@ -4,7 +4,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{binary, run, run_in, stdout, wait_for_file, wait_with_timeout, TestDir};
+use common::{binary, pid_alive, run, run_in, stderr, stdout, wait_for_file, wait_with_timeout, TestDir};
 
 #[test]
 fn par_1_respects_concurrency_limit() {
@@ -178,19 +178,6 @@ fn parallel_stream_invalid_utf8_fails_cleanly() {
     );
 }
 
-fn pid_alive(pid: i32) -> bool {
-    if unsafe { libc::kill(pid, 0) } != 0 {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            return stat.split_whitespace().nth(2) != Some("Z");
-        }
-    }
-    true
-}
-
 #[test]
 fn par_8_unbounded_stream_fail_fast_kills_all_49_process_groups() {
     let dir = TestDir::new("par8");
@@ -253,4 +240,16 @@ fn par_8_unbounded_stream_fail_fast_kills_all_49_process_groups() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn parallel_progress_prints_counts_without_cmd_logs() {
+    let out = run(
+        &["--parallel=2", "--progress", "echo {npad}:{}"],
+        "a\nb\nc\n",
+    );
+    assert!(out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("[3/3]"), "stderr={err}");
+    assert!(!err.contains("[1] $"), "stderr={err}");
 }

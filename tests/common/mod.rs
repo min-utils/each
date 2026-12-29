@@ -89,3 +89,16 @@ pub fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitSta
         }
     }
 }
+
+pub fn pid_alive(pid: i32) -> bool {
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            return stat.split_whitespace().nth(2) != Some("Z");
+        }
+    }
+    true
+}
