@@ -1,5 +1,6 @@
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -182,11 +183,43 @@ pub fn run_batch(items: &[Item], opts: &Opts, template: &str) -> i32 {
     final_code
 }
 
+fn kill_child_tree(child: &mut Child) {
+    // Each child is spawned as its own process group (pgid == pid), so signaling
+    // the negative pid reaches both `sh` and any descendants it started.
+    if let Ok(pid) = i32::try_from(child.id()) {
+        if pid > 1 {
+            let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+    let _ = child.kill();
+}
+
 fn kill_all(children: &Mutex<Vec<Option<Child>>>) {
     if let Ok(mut list) = children.lock() {
         for ch in list.iter_mut().flatten() {
-            let _ = ch.kill();
+            kill_child_tree(ch);
         }
+    }
+}
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() -> (libc::sighandler_t, libc::sighandler_t) {
+    INTERRUPTED.store(false, Ordering::SeqCst);
+    let handler = handle_termination_signal as *const () as libc::sighandler_t;
+    let previous_int = unsafe { libc::signal(libc::SIGINT, handler) };
+    let previous_term = unsafe { libc::signal(libc::SIGTERM, handler) };
+    (previous_int, previous_term)
+}
+
+fn restore_signal_handlers(previous: (libc::sighandler_t, libc::sighandler_t)) {
+    unsafe {
+        libc::signal(libc::SIGINT, previous.0);
+        libc::signal(libc::SIGTERM, previous.1);
     }
 }
 
@@ -226,6 +259,7 @@ pub fn run_parallel(items: &[Item], opts: &Opts, template: &str) -> i32 {
     let errors: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
     let children: Arc<Mutex<Vec<Option<Child>>>> =
         Arc::new(Mutex::new((0..filtered.len()).map(|_| None).collect()));
+    let previous_handlers = install_signal_handlers();
 
     thread::scope(|s| {
         for _ in 0..max_concurrency {
@@ -239,6 +273,12 @@ pub fn run_parallel(items: &[Item], opts: &Opts, template: &str) -> i32 {
 
             s.spawn(move || {
                 while !aborted.load(Ordering::SeqCst) {
+                    if INTERRUPTED.load(Ordering::SeqCst) {
+                        aborted.store(true, Ordering::SeqCst);
+                        kill_all(&children);
+                        break;
+                    }
+
                     let i = next_idx.fetch_add(1, Ordering::SeqCst);
                     let Some(item) = filtered.get(i) else { break };
                     let cmd = render_command(template, item, total);
@@ -247,7 +287,9 @@ pub fn run_parallel(items: &[Item], opts: &Opts, template: &str) -> i32 {
                         log_cmd(&item.number.to_string(), &cmd);
                     }
 
-                    let mut child = match Command::new("sh").arg("-c").arg(&cmd).spawn() {
+                    let mut command = Command::new("sh");
+                    command.arg("-c").arg(&cmd).process_group(0);
+                    let child = match command.spawn() {
                         Ok(c) => c,
                         Err(e) => {
                             eprintln!("{}", format!("each: command failed for item #{}: {e}", item.number).red());
@@ -259,27 +301,43 @@ pub fn run_parallel(items: &[Item], opts: &Opts, template: &str) -> i32 {
                             continue;
                         }
                     };
+                    let mut pending_child = Some(child);
                     {
                         let mut list = children.lock().unwrap();
-                        if aborted.load(Ordering::SeqCst) {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break;
+                        if !aborted.load(Ordering::SeqCst) {
+                            list[i] = pending_child.take();
                         }
-                        list[i] = Some(child);
+                    }
+                    if let Some(mut child) = pending_child {
+                        kill_child_tree(&mut child);
+                        let _ = child.wait();
+                        break;
                     }
 
                     let code = loop {
-                        let status = children.lock().unwrap()[i].as_mut().map(Child::try_wait);
+                        if INTERRUPTED.load(Ordering::SeqCst) {
+                            aborted.store(true, Ordering::SeqCst);
+                            kill_all(&children);
+                        }
+                        let mut list = children.lock().unwrap();
+                        let status = list[i].as_mut().map(Child::try_wait);
                         match status {
-                            Some(Ok(Some(s))) => break s.code().unwrap_or(1),
-                            Some(Ok(None)) => thread::sleep(Duration::from_millis(10)),
-                            _ => break 1,
+                            Some(Ok(Some(s))) => {
+                                list[i] = None;
+                                break s.code().unwrap_or(1);
+                            }
+                            Some(Ok(None)) => {
+                                drop(list);
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            _ => {
+                                list[i] = None;
+                                break 1;
+                            }
                         }
                     };
-                    children.lock().unwrap()[i] = None;
 
-                    if code != 0 {
+                    if code != 0 && !INTERRUPTED.load(Ordering::SeqCst) {
                         eprintln!(
                             "{}",
                             format!("each: command failed for item #{} with exit code {code}", item.number).red()
@@ -295,6 +353,81 @@ pub fn run_parallel(items: &[Item], opts: &Opts, template: &str) -> i32 {
         }
     });
 
-    let code = errors.lock().unwrap().first().copied().unwrap_or(0);
+    let code = if INTERRUPTED.load(Ordering::SeqCst) {
+        130
+    } else {
+        errors.lock().unwrap().first().copied().unwrap_or(0)
+    };
+    restore_signal_handlers(previous_handlers);
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn pid_alive(pid: i32) -> bool {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                return stat.split_whitespace().nth(2) != Some("Z");
+            }
+        }
+        let _ = pid;
+        true
+    }
+
+    #[test]
+    fn kill_all_kills_process_group_descendants() {
+        let pidfile = std::env::temp_dir().join(format!(
+            "each-kill-all-{}-{}.pid",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sleep 30 & echo $! > \"$1\"; wait")
+            .arg("sh")
+            .arg(&pidfile)
+            .process_group(0);
+        let child = command.spawn().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let grandchild_pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "grandchild did not start");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(pid_alive(grandchild_pid));
+
+        let children = Mutex::new(vec![Some(child)]);
+        kill_all(&children);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pid_alive(grandchild_pid) {
+            assert!(
+                Instant::now() < deadline,
+                "grandchild process {grandchild_pid} survived kill_all"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        for mut child in children.into_inner().unwrap().into_iter().flatten() {
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_file(&pidfile);
+    }
 }
