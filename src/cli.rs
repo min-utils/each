@@ -9,14 +9,17 @@ Placeholders in command:
   {filename}      Basename (file.txt)
   {stem}          Basename without extension (file)
   {ext}           Extension with dot (.txt)
-  {kebab}         kebab-case of value (also: camel, pascal, snake, lower, upper)
+  {kebab}         kebab-case of basename stem, preserving extension (also: camel, pascal, snake, lower, upper)
   {kebab-fn}      kebab-case of filename (also: camel-fn, pascal-fn, snake-fn, lower-fn, upper-fn)
   {kebab-stem}    kebab-case of stem (also: camel-stem, pascal-stem, snake-stem, lower-stem, upper-stem)
   {n}, {number}   1-based item number
   {i}, {index}    0-based item number
   {npad}, {numberpad}  1-based number zero-padded to total width
   {ipad}, {indexpad}   0-based index zero-padded to total width
-  {today}         Current date YYYY-MM-DD";
+  {today}         Current date YYYY-MM-DD
+
+Batch mode replaces each placeholder in place with the space-separated values
+for the current chunk; wrap suffixes per item in the command itself.";
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -26,7 +29,7 @@ Placeholders in command:
 )]
 pub struct Opts {
     /// Parse stdin as JSON array
-    #[arg(long)]
+    #[arg(long, conflicts_with = "split")]
     pub json: bool,
 
     /// Split mode or custom delimiter (line, whitespace, blank, none, tab, backspace, null, newline, space, comma, colon, or literal)
@@ -77,5 +80,60 @@ impl Opts {
                 .collect::<Vec<_>>()
                 .join(" ")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_1_conflicting_flags_exit_code_2() {
+        let err = Opts::try_parse_from(["each", "--json", "--split=comma", "echo"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+
+        let err = Opts::try_parse_from(["each", "--batch=2", "--parallel=2", "echo"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn cli_2_batch_without_value_sets_zero() {
+        let opts = Opts::try_parse_from(["each", "--batch", "echo"]).unwrap();
+        assert_eq!(opts.batch, Some(0));
+    }
+
+    #[test]
+    fn cli_3_batch_without_equals_treats_number_as_command() {
+        let opts = Opts::try_parse_from(["each", "--batch", "2", "echo"]).unwrap();
+        assert_eq!(opts.batch, Some(0));
+        assert_eq!(opts.command, vec!["2", "echo"]);
+    }
+
+    #[test]
+    fn cli_4_parallel_value_parsing() {
+        let opts = Opts::try_parse_from(["each", "--parallel", "echo"]).unwrap();
+        assert_eq!(opts.parallel, Some(0));
+
+        let opts = Opts::try_parse_from(["each", "--parallel=4", "echo"]).unwrap();
+        assert_eq!(opts.parallel, Some(4));
+
+        let opts = Opts::try_parse_from(["each", "--parallel", "4", "echo"]).unwrap();
+        assert_eq!(opts.parallel, Some(0));
+        assert_eq!(opts.command, vec!["4", "echo"]);
+    }
+
+    #[test]
+    fn cli_5_command_with_hyphen_flags() {
+        let opts = Opts::try_parse_from(["each", "ls", "-la", "--color=never"]).unwrap();
+        assert_eq!(opts.command, vec!["ls", "-la", "--color=never"]);
+    }
+
+    #[test]
+    fn cli_6_command_string_single_vs_multi_arg() {
+        let single = Opts::try_parse_from(["each", "echo {}"]).unwrap();
+        assert_eq!(single.command_string(), "echo {}");
+
+        let multi = Opts::try_parse_from(["each", "mv", "{}", "prefix {stem}.md"]).unwrap();
+        assert_eq!(multi.command_string(), "mv {} 'prefix '{stem}.md");
     }
 }
