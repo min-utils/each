@@ -263,6 +263,7 @@ pub fn run_parallel(items: &[Item], opts: &Opts, template: &str) -> i32 {
                         let mut list = children.lock().unwrap();
                         if aborted.load(Ordering::SeqCst) {
                             let _ = child.kill();
+                            let _ = child.wait();
                             break;
                         }
                         list[i] = Some(child);

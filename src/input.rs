@@ -127,4 +127,22 @@ mod tests {
             vec!["x", "42", r#"{"a":1}"#]
         );
     }
+
+    #[test]
+    fn test_parse_stdin_null_preserves_whitespace() {
+        assert_eq!(
+            parse_stdin("  a  \0  b  \0", false, "null", false).unwrap(),
+            vec!["  a  ", "  b  "]
+        );
+        assert_eq!(
+            parse_stdin("  a  \0  b  \0", false, "null", true).unwrap(),
+            vec!["  a  ", "  b  ", ""]
+        );
+    }
+
+    #[test]
+    fn test_split_by_blank_lines_empty() {
+        assert_eq!(split_by_blank_lines("", true), vec![String::new()]);
+        assert_eq!(split_by_blank_lines("", false), Vec::<String>::new());
+    }
 }
