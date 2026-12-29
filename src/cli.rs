@@ -1,6 +1,15 @@
+use std::num::NonZeroUsize;
+
 use clap::Parser;
 
 use crate::render::quote_arg_for_shell;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecMode {
+    Sequential,
+    Batch(Option<NonZeroUsize>),
+    Parallel(Option<NonZeroUsize>),
+}
 
 const AFTER_HELP: &str = "\
 Placeholders in command:
@@ -70,6 +79,16 @@ pub struct Opts {
 }
 
 impl Opts {
+    pub fn exec_mode(&self) -> ExecMode {
+        if let Some(batch) = self.batch {
+            ExecMode::Batch(NonZeroUsize::new(batch))
+        } else if let Some(parallel) = self.parallel {
+            ExecMode::Parallel(NonZeroUsize::new(parallel))
+        } else {
+            ExecMode::Sequential
+        }
+    }
+
     pub fn command_string(&self) -> String {
         if self.command.len() == 1 {
             self.command[0].clone()

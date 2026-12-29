@@ -5,102 +5,13 @@ mod render;
 
 use std::io::{self, Read};
 use std::process::ExitCode;
-use std::sync::mpsc;
-use std::thread;
 
 use clap::Parser;
 use colored::Colorize;
 
-use crate::cli::Opts;
-use crate::input::{make_items, parse_stdin, DelimStream};
+use crate::cli::{ExecMode, Opts};
+use crate::input::{make_items, parse_stdin, spawn_delim_stream, SplitMode};
 use crate::render::CompiledTemplate;
-
-struct StreamMode {
-    delimiter: u8,
-    trim: bool,
-    strip_cr: bool,
-}
-
-/// Reads delimiter-separated items on a background thread so the command loop
-/// can still react to signals or fail-fast aborts while stdin is idle.
-fn spawn_delim_stream(mode: StreamMode, keep_empty: bool) -> mpsc::Receiver<io::Result<String>> {
-    let (tx, rx) = mpsc::sync_channel(1);
-    thread::spawn(move || {
-        let stdin = io::stdin();
-        let values = DelimStream::new(
-            stdin.lock(),
-            mode.delimiter,
-            keep_empty,
-            mode.trim,
-            mode.strip_cr,
-        );
-        for value in values {
-            if tx.send(value).is_err() {
-                break;
-            }
-        }
-    });
-    rx
-}
-
-fn stream_mode(split: &str) -> Option<StreamMode> {
-    let mode = match split {
-        "line" => StreamMode {
-            delimiter: b'\n',
-            trim: true,
-            strip_cr: true,
-        },
-        "tab" => StreamMode {
-            delimiter: b'\t',
-            trim: false,
-            strip_cr: false,
-        },
-        "backspace" => StreamMode {
-            delimiter: 0x08,
-            trim: false,
-            strip_cr: false,
-        },
-        "null" => StreamMode {
-            delimiter: 0,
-            trim: false,
-            strip_cr: false,
-        },
-        "newline" => StreamMode {
-            delimiter: b'\n',
-            trim: false,
-            strip_cr: false,
-        },
-        "space" => StreamMode {
-            delimiter: b' ',
-            trim: false,
-            strip_cr: false,
-        },
-        "comma" => StreamMode {
-            delimiter: b',',
-            trim: false,
-            strip_cr: false,
-        },
-        "colon" => StreamMode {
-            delimiter: b':',
-            trim: false,
-            strip_cr: false,
-        },
-        "none" | "whitespace" | "blank" => return None,
-        other => {
-            let bytes = other.as_bytes();
-            if bytes.len() == 1 {
-                StreamMode {
-                    delimiter: bytes[0],
-                    trim: false,
-                    strip_cr: false,
-                }
-            } else {
-                return None;
-            }
-        }
-    };
-    Some(mode)
-}
 
 fn exit_code_from_i32(code: i32) -> ExitCode {
     ExitCode::from(u8::try_from(code).unwrap_or(1))
@@ -109,19 +20,23 @@ fn exit_code_from_i32(code: i32) -> ExitCode {
 fn main() -> ExitCode {
     let opts = Opts::parse();
     let template = CompiledTemplate::compile(&opts.command_string());
+    let exec_mode = opts.exec_mode();
+    let split_mode = SplitMode::parse(&opts.split);
 
     if !opts.json && !template.needs_pad() {
-        if let Some(mode) = stream_mode(&opts.split) {
-            let sequential_stream = opts.batch.is_none() && opts.parallel.is_none();
-            let parallel_stream = opts.parallel.is_some() && !opts.accept;
-            if sequential_stream || parallel_stream {
-                let values = spawn_delim_stream(mode, opts.keep_empty);
-                let code = if sequential_stream {
-                    exec::run_sequential_stream(&opts, &template, values)
-                } else {
-                    exec::run_parallel_stream(&opts, &template, values)
-                };
-                return exit_code_from_i32(code);
+        if let Some(config) = split_mode.stream_config() {
+            match exec_mode {
+                ExecMode::Sequential => {
+                    let values = spawn_delim_stream(config, opts.keep_empty);
+                    return exit_code_from_i32(exec::run_sequential_stream(&opts, &template, values));
+                }
+                ExecMode::Parallel(limit) if !opts.accept => {
+                    let values = spawn_delim_stream(config, opts.keep_empty);
+                    return exit_code_from_i32(exec::run_parallel_stream(
+                        &opts, &template, values, limit,
+                    ));
+                }
+                _ => {}
             }
         }
     }
@@ -145,12 +60,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let code = if opts.batch.is_some() {
-        exec::run_batch(&items, &opts, &template)
-    } else if opts.parallel.is_some() {
-        exec::run_parallel(&items, &opts, &template)
-    } else {
-        exec::run_sequential(&items, &opts, &template)
+    let code = match exec_mode {
+        ExecMode::Batch(limit) => exec::run_batch(&items, &opts, &template, limit),
+        ExecMode::Parallel(limit) => exec::run_parallel(&items, &opts, &template, limit),
+        ExecMode::Sequential => exec::run_sequential(&items, &opts, &template),
     };
 
     exit_code_from_i32(code)
@@ -175,10 +88,16 @@ mod tests {
     #[test]
     fn stream_5_stream_mode_fallback_for_multibyte_and_special_modes() {
         for mode in ["whitespace", "blank", "none", "::", "—", "🚀"] {
-            assert!(stream_mode(mode).is_none(), "mode={mode}");
+            assert!(
+                SplitMode::parse(mode).stream_config().is_none(),
+                "mode={mode}"
+            );
         }
         for mode in ["line", "tab", "null", "comma", ";"] {
-            assert!(stream_mode(mode).is_some(), "mode={mode}");
+            assert!(
+                SplitMode::parse(mode).stream_config().is_some(),
+                "mode={mode}"
+            );
         }
     }
 

@@ -6,69 +6,62 @@ use shlex::try_quote;
 use crate::input::Item;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Placeholder {
-    Item,
-    Raw,
-    Filename,
-    Stem,
-    Ext,
+enum CaseStyle {
     Kebab,
     Camel,
     Pascal,
     Snake,
     Lower,
     Upper,
-    KebabFn,
-    CamelFn,
-    PascalFn,
-    SnakeFn,
-    LowerFn,
-    UpperFn,
-    KebabStem,
-    CamelStem,
-    PascalStem,
-    SnakeStem,
-    LowerStem,
-    UpperStem,
-    N,
+}
+
+impl CaseStyle {
+    fn apply(self, s: &str) -> String {
+        match self {
+            CaseStyle::Kebab => s.to_kebab_case(),
+            CaseStyle::Camel => s.to_lower_camel_case(),
+            CaseStyle::Pascal => s.to_pascal_case(),
+            CaseStyle::Snake => s.to_snake_case(),
+            CaseStyle::Lower => s.to_lowercase(),
+            CaseStyle::Upper => s.to_uppercase(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaseTarget {
+    PathStem,
+    Filename,
+    Stem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placeholder {
+    Item,
+    Raw,
+    Filename,
+    Stem,
+    Ext,
+    Case(CaseStyle, CaseTarget),
     Number,
-    I,
     Index,
+    NumberPad,
+    IndexPad,
     Today,
-    Ipad,
-    Indexpad,
-    Npad,
-    Numberpad,
 }
 
 impl Placeholder {
     fn needs_pad(self) -> bool {
-        matches!(
-            self,
-            Placeholder::Ipad | Placeholder::Indexpad | Placeholder::Npad | Placeholder::Numberpad
-        )
+        matches!(self, Placeholder::NumberPad | Placeholder::IndexPad)
     }
 
     fn needs_path_parts(self) -> bool {
-        !matches!(
+        matches!(
             self,
-            Placeholder::Item
-                | Placeholder::Raw
-                | Placeholder::Kebab
-                | Placeholder::Camel
-                | Placeholder::Pascal
-                | Placeholder::Snake
-                | Placeholder::Lower
-                | Placeholder::Upper
-                | Placeholder::N
-                | Placeholder::Number
-                | Placeholder::I
-                | Placeholder::Index
-                | Placeholder::Today
-                | Placeholder::Ipad
-                | Placeholder::Indexpad
-                | Placeholder::Npad
-                | Placeholder::Numberpad
+            Placeholder::Filename
+                | Placeholder::Stem
+                | Placeholder::Ext
+                | Placeholder::Case(_, CaseTarget::Filename | CaseTarget::Stem)
         )
     }
 }
@@ -80,33 +73,29 @@ fn parse_placeholder(s: &str) -> Option<Placeholder> {
         "{filename}" => Placeholder::Filename,
         "{stem}" => Placeholder::Stem,
         "{ext}" => Placeholder::Ext,
-        "{kebab}" => Placeholder::Kebab,
-        "{camel}" => Placeholder::Camel,
-        "{pascal}" => Placeholder::Pascal,
-        "{snake}" => Placeholder::Snake,
-        "{lower}" => Placeholder::Lower,
-        "{upper}" => Placeholder::Upper,
-        "{kebab-fn}" => Placeholder::KebabFn,
-        "{camel-fn}" => Placeholder::CamelFn,
-        "{pascal-fn}" => Placeholder::PascalFn,
-        "{snake-fn}" => Placeholder::SnakeFn,
-        "{lower-fn}" => Placeholder::LowerFn,
-        "{upper-fn}" => Placeholder::UpperFn,
-        "{kebab-stem}" => Placeholder::KebabStem,
-        "{camel-stem}" => Placeholder::CamelStem,
-        "{pascal-stem}" => Placeholder::PascalStem,
-        "{snake-stem}" => Placeholder::SnakeStem,
-        "{lower-stem}" => Placeholder::LowerStem,
-        "{upper-stem}" => Placeholder::UpperStem,
-        "{n}" => Placeholder::N,
-        "{number}" => Placeholder::Number,
-        "{i}" => Placeholder::I,
-        "{index}" => Placeholder::Index,
+        "{kebab}" => Placeholder::Case(CaseStyle::Kebab, CaseTarget::PathStem),
+        "{camel}" => Placeholder::Case(CaseStyle::Camel, CaseTarget::PathStem),
+        "{pascal}" => Placeholder::Case(CaseStyle::Pascal, CaseTarget::PathStem),
+        "{snake}" => Placeholder::Case(CaseStyle::Snake, CaseTarget::PathStem),
+        "{lower}" => Placeholder::Case(CaseStyle::Lower, CaseTarget::PathStem),
+        "{upper}" => Placeholder::Case(CaseStyle::Upper, CaseTarget::PathStem),
+        "{kebab-fn}" => Placeholder::Case(CaseStyle::Kebab, CaseTarget::Filename),
+        "{camel-fn}" => Placeholder::Case(CaseStyle::Camel, CaseTarget::Filename),
+        "{pascal-fn}" => Placeholder::Case(CaseStyle::Pascal, CaseTarget::Filename),
+        "{snake-fn}" => Placeholder::Case(CaseStyle::Snake, CaseTarget::Filename),
+        "{lower-fn}" => Placeholder::Case(CaseStyle::Lower, CaseTarget::Filename),
+        "{upper-fn}" => Placeholder::Case(CaseStyle::Upper, CaseTarget::Filename),
+        "{kebab-stem}" => Placeholder::Case(CaseStyle::Kebab, CaseTarget::Stem),
+        "{camel-stem}" => Placeholder::Case(CaseStyle::Camel, CaseTarget::Stem),
+        "{pascal-stem}" => Placeholder::Case(CaseStyle::Pascal, CaseTarget::Stem),
+        "{snake-stem}" => Placeholder::Case(CaseStyle::Snake, CaseTarget::Stem),
+        "{lower-stem}" => Placeholder::Case(CaseStyle::Lower, CaseTarget::Stem),
+        "{upper-stem}" => Placeholder::Case(CaseStyle::Upper, CaseTarget::Stem),
+        "{n}" | "{number}" => Placeholder::Number,
+        "{i}" | "{index}" => Placeholder::Index,
+        "{npad}" | "{numberpad}" => Placeholder::NumberPad,
+        "{ipad}" | "{indexpad}" => Placeholder::IndexPad,
         "{today}" => Placeholder::Today,
-        "{ipad}" => Placeholder::Ipad,
-        "{indexpad}" => Placeholder::Indexpad,
-        "{npad}" => Placeholder::Npad,
-        "{numberpad}" => Placeholder::Numberpad,
         _ => return None,
     };
     Some(ph)
@@ -390,30 +379,17 @@ fn eval_placeholder(
                 quote(ext)
             }
         }
-        Placeholder::Kebab => quote(&map_filename_stem(&item.value, |s| s.to_kebab_case())),
-        Placeholder::Camel => quote(&map_filename_stem(&item.value, |s| s.to_lower_camel_case())),
-        Placeholder::Pascal => quote(&map_filename_stem(&item.value, |s| s.to_pascal_case())),
-        Placeholder::Snake => quote(&map_filename_stem(&item.value, |s| s.to_snake_case())),
-        Placeholder::Lower => quote(&map_filename_stem(&item.value, |s| s.to_lowercase())),
-        Placeholder::Upper => quote(&map_filename_stem(&item.value, |s| s.to_uppercase())),
-        Placeholder::KebabFn => quote(&get_parts().fname.to_kebab_case()),
-        Placeholder::CamelFn => quote(&get_parts().fname.to_lower_camel_case()),
-        Placeholder::PascalFn => quote(&get_parts().fname.to_pascal_case()),
-        Placeholder::SnakeFn => quote(&get_parts().fname.to_snake_case()),
-        Placeholder::LowerFn => quote(&get_parts().fname.to_lowercase()),
-        Placeholder::UpperFn => quote(&get_parts().fname.to_uppercase()),
-        Placeholder::KebabStem => quote(&get_parts().stem.to_kebab_case()),
-        Placeholder::CamelStem => quote(&get_parts().stem.to_lower_camel_case()),
-        Placeholder::PascalStem => quote(&get_parts().stem.to_pascal_case()),
-        Placeholder::SnakeStem => quote(&get_parts().stem.to_snake_case()),
-        Placeholder::LowerStem => quote(&get_parts().stem.to_lowercase()),
-        Placeholder::UpperStem => quote(&get_parts().stem.to_uppercase()),
-        Placeholder::N | Placeholder::Number => item.number.to_string(),
-        Placeholder::I | Placeholder::Index => item.index().to_string(),
-        Placeholder::Npad | Placeholder::Numberpad => {
+        Placeholder::Case(style, CaseTarget::PathStem) => {
+            quote(&map_filename_stem(&item.value, |s| style.apply(s)))
+        }
+        Placeholder::Case(style, CaseTarget::Filename) => quote(&style.apply(get_parts().fname)),
+        Placeholder::Case(style, CaseTarget::Stem) => quote(&style.apply(get_parts().stem)),
+        Placeholder::Number => item.number.to_string(),
+        Placeholder::Index => item.index().to_string(),
+        Placeholder::NumberPad => {
             format!("{:0>width$}", item.number, width = ctx.pad_width)
         }
-        Placeholder::Ipad | Placeholder::Indexpad => {
+        Placeholder::IndexPad => {
             format!("{:0>width$}", item.index(), width = ctx.pad_width)
         }
         Placeholder::Today => ctx.today().to_string(),

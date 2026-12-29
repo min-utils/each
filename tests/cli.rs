@@ -1,52 +1,11 @@
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-fn binary() -> &'static str {
-    env!("CARGO_BIN_EXE_each")
-}
-
-fn run_in(cwd: Option<&PathBuf>, args: &[&str], input: &str) -> Output {
-    let mut cmd = Command::new(binary());
-    cmd.args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    let mut child = cmd.spawn().expect("spawn each");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    child.wait_with_output().unwrap()
-}
-
-fn run(args: &[&str], input: &str) -> Output {
-    run_in(None, args, input)
-}
-
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-fn temp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "each-test-{label}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+use common::{binary, run, run_in, stdout, wait_for_file, wait_with_timeout, TestDir};
 
 #[test]
 fn print_appends_quoted_item_when_no_placeholder() {
@@ -164,17 +123,16 @@ fn basename_placeholder_handles_trailing_slash() {
 
 #[test]
 fn parallel_runs_all_items() {
-    let dir = temp_dir("parallel");
+    let dir = TestDir::new("parallel");
     let out = run_in(
-        Some(&dir),
+        Some(&dir.path),
         &["--parallel=2", "--quiet", "touch"],
         "a\nb\nc\n",
     );
     assert!(out.status.success());
     for name in ["a", "b", "c"] {
-        assert!(dir.join(name).exists(), "missing {name}");
+        assert!(dir.path.join(name).exists(), "missing {name}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -229,10 +187,10 @@ fn print_exits_cleanly_on_broken_pipe() {
 
 #[test]
 fn parallel_fail_fast_kills_running_jobs() {
-    let dir = temp_dir("parallel-fail-fast");
+    let dir = TestDir::new("parallel-fail-fast");
     let started = Instant::now();
     let out = run_in(
-        Some(&dir),
+        Some(&dir.path),
         &[
             "--parallel=2",
             "--quiet",
@@ -248,10 +206,9 @@ fn parallel_fail_fast_kills_running_jobs() {
         started.elapsed()
     );
     assert!(
-        !dir.join("marker").exists(),
+        !dir.path.join("marker").exists(),
         "sibling job ran to completion"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -266,16 +223,15 @@ fn split_null_streams_names_with_spaces_and_newlines() {
 
 #[test]
 fn parallel_split_null_streams_items() {
-    let dir = temp_dir("parallel-null");
+    let dir = TestDir::new("parallel-null");
     let out = run_in(
-        Some(&dir),
+        Some(&dir.path),
         &["--split=null", "--parallel=2", "--quiet", "touch"],
         "a b\0c\0",
     );
     assert!(out.status.success());
-    assert!(dir.join("a b").exists());
-    assert!(dir.join("c").exists());
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(dir.path.join("a b").exists());
+    assert!(dir.path.join("c").exists());
 }
 
 #[test]
@@ -319,9 +275,9 @@ fn json_edge_cases() {
 
 #[test]
 fn sigint_escalates_to_sigkill_after_grace_period() {
-    let dir = temp_dir("sigint-escalate");
+    let dir = TestDir::new("sigint-escalate");
     let mut child = Command::new(binary())
-        .current_dir(&dir)
+        .current_dir(&dir.path)
         .args(["--quiet", "trap '' TERM; touch started; sleep 30; : {}"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -332,11 +288,7 @@ fn sigint_escalates_to_sigkill_after_grace_period() {
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(b"item\n").unwrap();
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !dir.join("started").exists() {
-        assert!(Instant::now() < deadline, "child command did not start");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_file(&dir.path.join("started"), Duration::from_secs(5));
     let started = Instant::now();
     unsafe {
         libc::kill(child.id() as i32, libc::SIGINT);
@@ -348,23 +300,6 @@ fn sigint_escalates_to_sigkill_after_grace_period() {
         elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(3),
         "unexpected termination time: {elapsed:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-fn wait_with_timeout(
-    child: &mut std::process::Child,
-    timeout: Duration,
-) -> Option<std::process::ExitStatus> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait().unwrap() {
-            Some(status) => return Some(status),
-            None if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            None => return None,
-        }
-    }
 }
 
 #[test]
@@ -430,9 +365,9 @@ fn parallel_stream_fail_fast_with_many_items_does_not_deadlock() {
 
 #[test]
 fn sigterm_returns_143_and_cleans_up_child() {
-    let dir = temp_dir("sigterm");
+    let dir = TestDir::new("sigterm");
     let mut child = Command::new(binary())
-        .current_dir(&dir)
+        .current_dir(&dir.path)
         .args(["--quiet", "touch started; sleep 30; : {}"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -443,11 +378,7 @@ fn sigterm_returns_143_and_cleans_up_child() {
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(b"item\n").unwrap();
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !dir.join("started").exists() {
-        assert!(Instant::now() < deadline, "child command did not start");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_file(&dir.path.join("started"), Duration::from_secs(5));
     let started = Instant::now();
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
@@ -455,5 +386,4 @@ fn sigterm_returns_143_and_cleans_up_child() {
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(143));
     assert!(started.elapsed() < Duration::from_secs(3));
-    let _ = std::fs::remove_dir_all(&dir);
 }

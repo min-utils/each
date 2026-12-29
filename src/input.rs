@@ -1,4 +1,6 @@
 use std::io::{self, BufRead};
+use std::sync::mpsc;
+use std::thread;
 
 use serde_json::Value;
 
@@ -16,6 +18,78 @@ impl Item {
     pub fn index(&self) -> usize {
         self.number - 1
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitMode {
+    Line,
+    Whitespace,
+    Blank,
+    None,
+    Delimiter(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamConfig {
+    pub delimiter: u8,
+    pub trim: bool,
+    pub strip_cr: bool,
+}
+
+impl SplitMode {
+    pub fn parse(mode: &str) -> Self {
+        match mode {
+            "line" => Self::Line,
+            "whitespace" => Self::Whitespace,
+            "blank" => Self::Blank,
+            "none" => Self::None,
+            other => Self::Delimiter(named_delimiter(other).to_string()),
+        }
+    }
+
+    pub fn stream_config(&self) -> Option<StreamConfig> {
+        match self {
+            Self::Line => Some(StreamConfig {
+                delimiter: b'\n',
+                trim: true,
+                strip_cr: true,
+            }),
+            Self::Whitespace | Self::Blank | Self::None => None,
+            Self::Delimiter(delim) => {
+                let bytes = delim.as_bytes();
+                (bytes.len() == 1).then_some(StreamConfig {
+                    delimiter: bytes[0],
+                    trim: false,
+                    strip_cr: false,
+                })
+            }
+        }
+    }
+}
+
+/// Reads delimiter-separated items on a background thread so the command loop
+/// can still react to signals or fail-fast aborts while stdin is idle.
+pub fn spawn_delim_stream(
+    config: StreamConfig,
+    keep_empty: bool,
+) -> mpsc::Receiver<io::Result<String>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let stdin = io::stdin();
+        let values = DelimStream::new(
+            stdin.lock(),
+            config.delimiter,
+            keep_empty,
+            config.trim,
+            config.strip_cr,
+        );
+        for value in values {
+            if tx.send(value).is_err() {
+                break;
+            }
+        }
+    });
+    rx
 }
 
 fn named_delimiter(mode: &str) -> &str {
@@ -91,29 +165,30 @@ pub fn parse_stdin(
         });
     }
 
-    let items: Vec<String> = match split_mode {
-        "none" => vec![text.to_string()],
-        "line" => text
+    let mode = SplitMode::parse(split_mode);
+    let items: Vec<String> = match &mode {
+        SplitMode::None => vec![text.to_string()],
+        SplitMode::Line => text
             .replace("\r\n", "\n")
             .split('\n')
             .map(ToString::to_string)
             .collect(),
-        "whitespace" => text.split_whitespace().map(ToString::to_string).collect(),
-        "blank" => {
+        SplitMode::Whitespace => text.split_whitespace().map(ToString::to_string).collect(),
+        SplitMode::Blank => {
             let normalized = normalize_newlines(text);
             split_by_blank_lines(&normalized, keep_empty)
         }
-        other => text
-            .split(named_delimiter(other))
-            .map(ToString::to_string)
-            .collect(),
+        SplitMode::Delimiter(delim) => text.split(delim.as_str()).map(ToString::to_string).collect(),
     };
 
     if keep_empty {
         return Ok(items);
     }
 
-    let trim_items = matches!(split_mode, "line" | "whitespace" | "blank");
+    let trim_items = matches!(
+        mode,
+        SplitMode::Line | SplitMode::Whitespace | SplitMode::Blank
+    );
     Ok(items
         .into_iter()
         .map(|s| if trim_items { s.trim().to_string() } else { s })
