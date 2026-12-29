@@ -178,3 +178,39 @@ fn parallel_print_exits_130_on_sigint_while_stdin_open() {
         Some(130)
     );
 }
+
+#[test]
+fn sig_7_signal_storm_shutdown_no_deadlock() {
+    let dir = TestDir::new("sig7");
+    let mut child = Command::new(binary())
+        .current_dir(&dir.path)
+        .args(["--quiet", "touch ready; sleep 30; : {}"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"item\n").unwrap();
+    wait_for_file(&dir.path.join("ready"), Duration::from_secs(5));
+
+    let started = Instant::now();
+    let pid = child.id() as i32;
+    for _ in 0..200 {
+        unsafe { libc::kill(pid, libc::SIGINT) };
+    }
+
+    let status = common::wait_with_timeout(&mut child, Duration::from_secs(3));
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert_eq!(
+        status.expect("each deadlocked during SIGINT storm").code(),
+        Some(130)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "signal storm shutdown took too long: {:?}",
+        started.elapsed()
+    );
+}

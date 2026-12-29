@@ -177,3 +177,80 @@ fn parallel_stream_invalid_utf8_fails_cleanly() {
         common::stderr(&out)
     );
 }
+
+fn pid_alive(pid: i32) -> bool {
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            return stat.split_whitespace().nth(2) != Some("Z");
+        }
+    }
+    true
+}
+
+#[test]
+fn par_8_unbounded_stream_fail_fast_kills_all_49_process_groups() {
+    let dir = TestDir::new("par8");
+    let mut child = Command::new(binary())
+        .current_dir(&dir.path)
+        .args([
+            "--parallel",
+            "--quiet",
+            "--fail-fast",
+            "if [ {} = fail ]; then exit 1; else sleep 30 & echo $! > gc_{}.pid; wait; fi",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    for i in 1..=49 {
+        writeln!(stdin, "{i}").unwrap();
+    }
+    stdin.flush().unwrap();
+
+    for i in 1..=49 {
+        wait_for_file(&dir.path.join(format!("gc_{i}.pid")), Duration::from_secs(5));
+    }
+
+    let gc_pids: Vec<i32> = (1..=49)
+        .map(|i| {
+            std::fs::read_to_string(dir.path.join(format!("gc_{i}.pid")))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+
+    writeln!(stdin, "fail").unwrap();
+    stdin.flush().unwrap();
+
+    let status = wait_with_timeout(&mut child, Duration::from_secs(5));
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert_eq!(
+        status.expect("unbounded parallel fail-fast hung with 50 items").code(),
+        Some(1)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let survivors: Vec<i32> = gc_pids.iter().copied().filter(|&p| pid_alive(p)).collect();
+        if survivors.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "surviving sleep 30 grandchildren after fail-fast: {survivors:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
