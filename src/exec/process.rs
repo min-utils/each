@@ -31,7 +31,7 @@ impl ProcessTracker {
     }
 
     pub(crate) fn allocate_slot(&self) -> usize {
-        let mut list = self.pids.lock().unwrap();
+        let mut list = self.pids.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(idx) = list.iter().position(|&s| s == Slot::Empty) {
             list[idx] = Slot::Reserved;
             idx
@@ -42,7 +42,7 @@ impl ProcessTracker {
     }
 
     pub(crate) fn release_slot(&self, slot: usize) {
-        let mut list = self.pids.lock().unwrap();
+        let mut list = self.pids.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = list.get_mut(slot) {
             if *entry == Slot::Reserved {
                 *entry = Slot::Empty;
@@ -51,7 +51,7 @@ impl ProcessTracker {
     }
 
     pub(crate) fn register(&self, slot: usize, pid: i32, aborted: Option<&AtomicBool>) -> bool {
-        let mut list = self.pids.lock().unwrap();
+        let mut list = self.pids.lock().unwrap_or_else(|e| e.into_inner());
         let stop = is_interrupted() || aborted.is_some_and(|a| a.load(Ordering::SeqCst));
         if stop {
             list[slot] = Slot::Empty;
@@ -68,22 +68,21 @@ impl ProcessTracker {
     }
 
     pub(crate) fn clear(&self, slot: usize, pid: i32) {
-        let mut list = self.pids.lock().unwrap();
+        let mut list = self.pids.lock().unwrap_or_else(|e| e.into_inner());
         if list.get(slot).copied() == Some(Slot::Running(pid)) {
             list[slot] = Slot::Empty;
         }
     }
 
     pub(crate) fn kill_all(&self) {
-        let snapshot: Vec<i32> = match self.pids.lock() {
-            Ok(list) => list
-                .iter()
+        let snapshot: Vec<i32> = {
+            let list = self.pids.lock().unwrap_or_else(|e| e.into_inner());
+            list.iter()
                 .filter_map(|&s| match s {
                     Slot::Running(pid) => Some(pid),
                     _ => None,
                 })
-                .collect(),
-            Err(_) => return,
+                .collect()
         };
         if snapshot.is_empty() {
             return;
@@ -93,23 +92,23 @@ impl ProcessTracker {
         }
         let deadline = Instant::now() + TERMINATE_GRACE;
         while Instant::now() < deadline {
-            let still_tracked = match self.pids.lock() {
-                Ok(list) => snapshot
+            let still_tracked = {
+                let list = self.pids.lock().unwrap_or_else(|e| e.into_inner());
+                snapshot
                     .iter()
-                    .any(|&pid| list.contains(&Slot::Running(pid)) && pid_group_alive(pid)),
-                Err(_) => false,
+                    .any(|&pid| list.contains(&Slot::Running(pid)) && pid_group_alive(pid))
             };
             if !still_tracked {
                 return;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let remaining: Vec<i32> = match self.pids.lock() {
-            Ok(list) => snapshot
+        let remaining: Vec<i32> = {
+            let list = self.pids.lock().unwrap_or_else(|e| e.into_inner());
+            snapshot
                 .into_iter()
                 .filter(|&pid| list.contains(&Slot::Running(pid)))
-                .collect(),
-            Err(_) => return,
+                .collect()
         };
         for pid in remaining {
             signal_pid_group(pid, libc::SIGKILL);
@@ -175,6 +174,21 @@ pub(crate) enum ChildError {
     Failed(i32),
 }
 
+struct SlotGuard<'a> {
+    tracker: &'a ProcessTracker,
+    slot: usize,
+    pid: Option<i32>,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        match self.pid {
+            Some(pid) => self.tracker.clear(self.slot, pid),
+            None => self.tracker.release_slot(self.slot),
+        }
+    }
+}
+
 pub(crate) fn run_child(
     cmd: &str,
     label: &str,
@@ -182,6 +196,11 @@ pub(crate) fn run_child(
     tracker: &ProcessTracker,
     aborted: Option<&AtomicBool>,
 ) -> Result<i32, ChildError> {
+    let mut guard = SlotGuard {
+        tracker,
+        slot,
+        pid: None,
+    };
     let mut command = shell_command(cmd);
     command.process_group(0);
     let mut child = match command.spawn() {
@@ -209,8 +228,9 @@ pub(crate) fn run_child(
             ChildError::Aborted
         });
     }
+    guard.pid = Some(pid);
     let status = child.wait();
-    tracker.clear(slot, pid);
+    drop(guard);
     if is_interrupted() {
         return Err(ChildError::Failed(interrupted_exit_code()));
     }

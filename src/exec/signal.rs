@@ -25,6 +25,7 @@ pub(crate) fn interrupted_exit_code() -> i32 {
 }
 
 extern "C" fn handle_termination_signal(sig: libc::c_int) {
+    let saved_errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
     INTERRUPTED_SIGNAL.store(sig, Ordering::SeqCst);
     INTERRUPTED.store(true, Ordering::SeqCst);
     let fd = SIGNAL_PIPE_WRITE.load(Ordering::SeqCst);
@@ -32,7 +33,31 @@ extern "C" fn handle_termination_signal(sig: libc::c_int) {
         let byte = 1u8;
         let _ = unsafe { libc::write(fd, &byte as *const u8 as *const libc::c_void, 1) };
     }
+    set_errno(saved_errno);
 }
+
+#[cfg(target_os = "linux")]
+fn set_errno(val: libc::c_int) {
+    unsafe {
+        *libc::__errno_location() = val;
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+fn set_errno(val: libc::c_int) {
+    unsafe {
+        *libc::__error() = val;
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+)))]
+fn set_errno(_val: libc::c_int) {}
 
 fn create_signal_pipe() -> io::Result<(RawFd, RawFd)> {
     let mut fds = [0 as RawFd; 2];
@@ -58,20 +83,27 @@ fn create_signal_pipe() -> io::Result<(RawFd, RawFd)> {
     Ok((fds[0], fds[1]))
 }
 
-fn install_signal_handlers(write_fd: RawFd) -> (libc::sighandler_t, libc::sighandler_t) {
+fn install_signal_handlers(write_fd: RawFd) -> (libc::sigaction, libc::sigaction) {
     INTERRUPTED.store(false, Ordering::SeqCst);
     INTERRUPTED_SIGNAL.store(0, Ordering::SeqCst);
     SIGNAL_PIPE_WRITE.store(write_fd, Ordering::SeqCst);
-    let handler = handle_termination_signal as *const () as libc::sighandler_t;
-    let previous_int = unsafe { libc::signal(libc::SIGINT, handler) };
-    let previous_term = unsafe { libc::signal(libc::SIGTERM, handler) };
+    let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+    act.sa_sigaction = handle_termination_signal as *const () as libc::sighandler_t;
+    act.sa_flags = 0;
+    unsafe { libc::sigemptyset(&mut act.sa_mask) };
+    let mut previous_int: libc::sigaction = unsafe { std::mem::zeroed() };
+    let mut previous_term: libc::sigaction = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::sigaction(libc::SIGINT, &act, &mut previous_int);
+        libc::sigaction(libc::SIGTERM, &act, &mut previous_term);
+    }
     (previous_int, previous_term)
 }
 
-fn restore_signal_handlers(previous: (libc::sighandler_t, libc::sighandler_t)) {
+fn restore_signal_handlers(previous: (libc::sigaction, libc::sigaction)) {
     unsafe {
-        libc::signal(libc::SIGINT, previous.0);
-        libc::signal(libc::SIGTERM, previous.1);
+        libc::sigaction(libc::SIGINT, &previous.0, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &previous.1, std::ptr::null_mut());
     }
     SIGNAL_PIPE_WRITE.store(-1, Ordering::SeqCst);
 }
@@ -81,7 +113,7 @@ fn restore_signal_handlers(previous: (libc::sighandler_t, libc::sighandler_t)) {
 struct SignalGuard {
     read_fd: RawFd,
     write_fd: RawFd,
-    previous_handlers: (libc::sighandler_t, libc::sighandler_t),
+    previous_handlers: (libc::sigaction, libc::sigaction),
 }
 
 impl SignalGuard {

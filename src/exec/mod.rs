@@ -97,6 +97,19 @@ enum StepOutcome {
     Exit(i32),
 }
 
+fn record_step(outcome: StepOutcome, first_error: &mut Option<i32>) -> Option<i32> {
+    match outcome {
+        StepOutcome::Ok | StepOutcome::Skipped => None,
+        StepOutcome::Failed(code) => {
+            if first_error.is_none() {
+                *first_error = Some(code);
+            }
+            None
+        }
+        StepOutcome::Exit(code) => Some(code),
+    }
+}
+
 fn execute_command(
     cmd: &str,
     log_label: &str,
@@ -154,14 +167,11 @@ pub fn run_sequential(items: &[Item], opts: &Opts, template: &CompiledTemplate) 
             let cmd = template.render_command(item, &ctx);
             let log_label = item.number.to_string();
             let fail_label = format!("item #{}", item.number);
-            match execute_command(&cmd, &log_label, &fail_label, opts, tracker) {
-                StepOutcome::Ok | StepOutcome::Skipped => {}
-                StepOutcome::Failed(code) => {
-                    if first_error.is_none() {
-                        first_error = Some(code);
-                    }
-                }
-                StepOutcome::Exit(code) => return code,
+            if let Some(code) = record_step(
+                execute_command(&cmd, &log_label, &fail_label, opts, tracker),
+                &mut first_error,
+            ) {
+                return code;
             }
         }
         first_error.unwrap_or(0)
@@ -196,14 +206,11 @@ pub fn run_sequential_stream(
             let cmd = template.render_command(&item, &ctx);
             let log_label = item.number.to_string();
             let fail_label = format!("item #{}", item.number);
-            match execute_command(&cmd, &log_label, &fail_label, opts, tracker) {
-                StepOutcome::Ok | StepOutcome::Skipped => {}
-                StepOutcome::Failed(code) => {
-                    if first_error.is_none() {
-                        first_error = Some(code);
-                    }
-                }
-                StepOutcome::Exit(code) => return code,
+            if let Some(code) = record_step(
+                execute_command(&cmd, &log_label, &fail_label, opts, tracker),
+                &mut first_error,
+            ) {
+                return code;
             }
         }
         first_error.unwrap_or(0)
@@ -232,14 +239,11 @@ pub fn run_batch(
             let cmd = template.render_batch_command(chunk, &ctx);
             let log_label = format!("{start}-{end}");
             let fail_label = format!("items #{start}-{end}");
-            match execute_command(&cmd, &log_label, &fail_label, opts, tracker) {
-                StepOutcome::Ok | StepOutcome::Skipped => {}
-                StepOutcome::Failed(code) => {
-                    if first_error.is_none() {
-                        first_error = Some(code);
-                    }
-                }
-                StepOutcome::Exit(code) => return code,
+            if let Some(code) = record_step(
+                execute_command(&cmd, &log_label, &fail_label, opts, tracker),
+                &mut first_error,
+            ) {
+                return code;
             }
         }
         first_error.unwrap_or(0)
@@ -284,16 +288,29 @@ impl ParallelState<'_> {
     }
 
     fn record_error(&self, item_number: usize, code: i32) {
-        self.errors.lock().unwrap().push((item_number, code));
+        self.errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((item_number, code));
         if self.opts.fail_fast {
             self.aborted.store(true, Ordering::SeqCst);
             self.tracker.kill_all();
         }
     }
+
+    fn abort_on_stream_error(&self, item_number: usize, err: &io::Error) {
+        eprintln!("{}", format!("each: failed to read stdin: {err}").red());
+        self.errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((item_number, 1));
+        self.aborted.store(true, Ordering::SeqCst);
+        self.tracker.kill_all();
+    }
 }
 
 fn final_parallel_code(errors: &Mutex<Vec<(usize, i32)>>) -> i32 {
-    let errors = errors.lock().unwrap();
+    let errors = errors.lock().unwrap_or_else(|e| e.into_inner());
     errors
         .iter()
         .min_by_key(|(number, _)| *number)
@@ -448,7 +465,7 @@ pub fn run_parallel_stream(
                             break;
                         }
                         let item = {
-                            let rx = job_rx.lock().unwrap();
+                            let rx = job_rx.lock().unwrap_or_else(|e| e.into_inner());
                             rx.recv()
                         };
                         let Ok(item) = item else { break };
@@ -475,10 +492,7 @@ pub fn run_parallel_stream(
                                 break;
                             }
                             StreamStep::Error(e) => {
-                                eprintln!("{}", format!("each: failed to read stdin: {e}").red());
-                                state.errors.lock().unwrap().push((next_number, 1));
-                                state.aborted.store(true, Ordering::SeqCst);
-                                tracker.kill_all();
+                                state.abort_on_stream_error(next_number, &e);
                                 break;
                             }
                         };
@@ -504,10 +518,7 @@ pub fn run_parallel_stream(
                                 break;
                             }
                             StreamStep::Error(e) => {
-                                eprintln!("{}", format!("each: failed to read stdin: {e}").red());
-                                state.errors.lock().unwrap().push((next_number, 1));
-                                state.aborted.store(true, Ordering::SeqCst);
-                                tracker.kill_all();
+                                state.abort_on_stream_error(next_number, &e);
                                 break;
                             }
                         };
