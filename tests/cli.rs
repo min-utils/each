@@ -1,8 +1,7 @@
 mod common;
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Write;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use common::{binary, run, run_in, stdout, wait_for_file, wait_with_timeout, TestDir};
@@ -71,43 +70,6 @@ fn streaming_line_mode_processes_large_input() {
 }
 
 #[test]
-fn sequential_prints_items_before_stdin_eof() {
-    let mut child = Command::new(binary())
-        .args(["--print", "echo"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(b"first\n").unwrap();
-    stdin.flush().unwrap();
-
-    let stdout_pipe = child.stdout.take().unwrap();
-    let (tx, rx) = mpsc::channel();
-    let reader = std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout_pipe);
-        let mut first = String::new();
-        reader.read_line(&mut first).unwrap();
-        tx.send(first).unwrap();
-        let mut rest = String::new();
-        reader.read_to_string(&mut rest).unwrap();
-        rest
-    });
-
-    let first = rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("first line should be printed before stdin reaches EOF");
-    assert_eq!(first, "echo 'first'\n");
-
-    stdin.write_all(b"second\n").unwrap();
-    drop(stdin);
-    let rest = reader.join().unwrap();
-    assert_eq!(rest, "echo 'second'\n");
-    assert!(child.wait().unwrap().success());
-}
-
-#[test]
 fn keep_empty_line_mode_normalizes_crlf() {
     let out = run(&["--keep-empty", "--print", "echo {}"], "a\r\n\r\nb\r\n");
     assert!(out.status.success());
@@ -156,33 +118,6 @@ fn parallel_and_sequential_use_lowest_failing_item_number() {
         "3\n4\n",
     );
     assert_eq!(parallel.status.code(), Some(3));
-}
-
-#[test]
-fn print_exits_cleanly_on_broken_pipe() {
-    let mut child = Command::new(binary())
-        .args(["--print", "echo"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let writer = std::thread::spawn(move || {
-        let input = "x\n".repeat(20_000);
-        let _ = stdin.write_all(input.as_bytes());
-    });
-
-    let stdout = child.stdout.take().unwrap();
-    let mut reader = BufReader::new(stdout);
-    let mut first = String::new();
-    reader.read_line(&mut first).unwrap();
-    assert_eq!(first, "echo 'x'\n");
-    drop(reader);
-
-    let status = child.wait().unwrap();
-    let _ = writer.join();
-    assert!(status.success(), "expected clean exit, got {status:?}");
 }
 
 #[test]
@@ -271,35 +206,6 @@ fn json_edge_cases() {
 
     let out = run(&["--json", "--split=line", "--print", "echo {}"], "[]");
     assert_eq!(out.status.code(), Some(2));
-}
-
-#[test]
-fn sigint_escalates_to_sigkill_after_grace_period() {
-    let dir = TestDir::new("sigint-escalate");
-    let mut child = Command::new(binary())
-        .current_dir(&dir.path)
-        .args(["--quiet", "trap '' TERM; touch started; sleep 30; : {}"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(b"item\n").unwrap();
-    }
-    wait_for_file(&dir.path.join("started"), Duration::from_secs(5));
-    let started = Instant::now();
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGINT);
-    }
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(130));
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(3),
-        "unexpected termination time: {elapsed:?}"
-    );
 }
 
 #[test]

@@ -1,3 +1,6 @@
+#[cfg(not(unix))]
+compile_error!("each currently supports Unix-like platforms only");
+
 mod cli;
 mod exec;
 mod input;
