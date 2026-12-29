@@ -10,6 +10,6 @@ clap = { version = "4.6.10", features = ["derive"] }
 clap_complete = "4.6.12"
 colored = "3.1.1"
 heck = "0.5.0"
-libc = "0.2"
+libc = "0.2.192"
 serde_json = "1.0.157"
 shlex = "2.0.1"
