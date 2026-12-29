@@ -10,7 +10,7 @@ homepage: https://github.com/min-utils/each
 license: MIT
 
 contents:
-  - src: "${NFPM_BIN}"
+  - src: staging/each
     dst: /usr/bin/each
     file_info:
       mode: 0755
