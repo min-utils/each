@@ -168,11 +168,18 @@ pub fn parse_stdin(
     let mode = SplitMode::parse(split_mode);
     let items: Vec<String> = match &mode {
         SplitMode::None => vec![text.to_string()],
-        SplitMode::Line => text
-            .replace("\r\n", "\n")
-            .split('\n')
-            .map(ToString::to_string)
-            .collect(),
+        SplitMode::Line => {
+            let mut items: Vec<String> = text
+                .split('\n')
+                .map(|s| s.strip_suffix('\r').unwrap_or(s).to_string())
+                .collect();
+            if text.ends_with('\r') {
+                if let Some(last) = items.last_mut() {
+                    last.push('\r');
+                }
+            }
+            items
+        }
         SplitMode::Whitespace => text.split_whitespace().map(ToString::to_string).collect(),
         SplitMode::Blank => {
             let normalized = normalize_newlines(text);
@@ -273,8 +280,8 @@ impl<R: BufRead> Iterator for DelimStream<R> {
                             self.buf.pop();
                         }
                     }
-                    let item = match std::str::from_utf8(&self.buf) {
-                        Ok(s) => s.to_string(),
+                    let s = match std::str::from_utf8(&self.buf) {
+                        Ok(s) => s,
                         Err(_) => {
                             self.done = true;
                             return Some(Err(io::Error::new(
@@ -283,15 +290,13 @@ impl<R: BufRead> Iterator for DelimStream<R> {
                             )));
                         }
                     };
-                    if self.trim && !self.keep_empty {
-                        let trimmed = item.trim();
-                        if !trimmed.is_empty() {
-                            return Some(Ok(trimmed.to_string()));
-                        }
-                        continue;
-                    }
-                    if self.keep_empty || !item.is_empty() {
-                        return Some(Ok(item));
+                    let slice = if self.trim && !self.keep_empty {
+                        s.trim()
+                    } else {
+                        s
+                    };
+                    if self.keep_empty || !slice.is_empty() {
+                        return Some(Ok(slice.to_string()));
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

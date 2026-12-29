@@ -1,4 +1,6 @@
+use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use heck::{ToKebabCase, ToLowerCamelCase, ToPascalCase, ToSnakeCase};
 use shlex::try_quote;
@@ -226,19 +228,19 @@ fn today_string() -> String {
 #[derive(Debug, Clone)]
 pub struct RenderContext {
     pad_width: usize,
-    today: String,
+    today: OnceLock<String>,
 }
 
 impl RenderContext {
     pub fn new(total_items: usize) -> Self {
         Self {
             pad_width: total_items.to_string().len(),
-            today: today_string(),
+            today: OnceLock::new(),
         }
     }
 
     fn today(&self) -> &str {
-        &self.today
+        self.today.get_or_init(today_string).as_str()
     }
 }
 
@@ -295,14 +297,11 @@ impl CompiledTemplate {
         self.needs_pad
     }
 
-    fn literal_text(&self) -> String {
-        let mut out = String::new();
-        for token in &self.tokens {
-            if let Token::Literal(s) = token {
-                out.push_str(s);
-            }
+    fn literal_text(&self) -> &str {
+        match self.tokens.first() {
+            Some(Token::Literal(s)) => s.as_str(),
+            _ => "",
         }
-        out
     }
 
     pub fn render_command(&self, item: &Item, ctx: &RenderContext) -> String {
@@ -317,9 +316,7 @@ impl CompiledTemplate {
         for token in &self.tokens {
             match token {
                 Token::Literal(s) => out.push_str(s),
-                Token::Placeholder(ph) => {
-                    out.push_str(&eval_placeholder(*ph, item, ctx, parts));
-                }
+                Token::Placeholder(ph) => write_placeholder(*ph, item, ctx, parts, &mut out),
             }
         }
         out
@@ -350,7 +347,7 @@ impl CompiledTemplate {
                         } else {
                             None
                         };
-                        out.push_str(&eval_placeholder(*ph, item, ctx, parts));
+                        write_placeholder(*ph, item, ctx, parts, &mut out);
                     }
                 }
             }
@@ -359,40 +356,47 @@ impl CompiledTemplate {
     }
 }
 
-fn eval_placeholder(
+fn write_placeholder(
     ph: Placeholder,
     item: &Item,
     ctx: &RenderContext,
     parts: Option<PathParts<'_>>,
-) -> String {
+    out: &mut String,
+) {
     let get_parts = || parts.unwrap_or_else(|| PathParts::from_value(&item.value));
     match ph {
-        Placeholder::Item => quote_always(&item.value),
-        Placeholder::Raw => item.value.clone(),
-        Placeholder::Filename => quote(get_parts().fname),
-        Placeholder::Stem => quote(get_parts().stem),
+        Placeholder::Item => out.push_str(&quote_always(&item.value)),
+        Placeholder::Raw => out.push_str(&item.value),
+        Placeholder::Filename => out.push_str(&quote(get_parts().fname)),
+        Placeholder::Stem => out.push_str(&quote(get_parts().stem)),
         Placeholder::Ext => {
             let ext = get_parts().ext;
-            if ext.is_empty() {
-                String::new()
-            } else {
-                quote(ext)
+            if !ext.is_empty() {
+                out.push_str(&quote(ext));
             }
         }
         Placeholder::Case(style, CaseTarget::PathStem) => {
-            quote(&map_filename_stem(&item.value, |s| style.apply(s)))
+            out.push_str(&quote(&map_filename_stem(&item.value, |s| style.apply(s))));
         }
-        Placeholder::Case(style, CaseTarget::Filename) => quote(&style.apply(get_parts().fname)),
-        Placeholder::Case(style, CaseTarget::Stem) => quote(&style.apply(get_parts().stem)),
-        Placeholder::Number => item.number.to_string(),
-        Placeholder::Index => item.index().to_string(),
+        Placeholder::Case(style, CaseTarget::Filename) => {
+            out.push_str(&quote(&style.apply(get_parts().fname)));
+        }
+        Placeholder::Case(style, CaseTarget::Stem) => {
+            out.push_str(&quote(&style.apply(get_parts().stem)));
+        }
+        Placeholder::Number => {
+            let _ = write!(out, "{}", item.number);
+        }
+        Placeholder::Index => {
+            let _ = write!(out, "{}", item.index());
+        }
         Placeholder::NumberPad => {
-            format!("{:0>width$}", item.number, width = ctx.pad_width)
+            let _ = write!(out, "{:0>width$}", item.number, width = ctx.pad_width);
         }
         Placeholder::IndexPad => {
-            format!("{:0>width$}", item.index(), width = ctx.pad_width)
+            let _ = write!(out, "{:0>width$}", item.index(), width = ctx.pad_width);
         }
-        Placeholder::Today => ctx.today().to_string(),
+        Placeholder::Today => out.push_str(ctx.today()),
     }
 }
 
