@@ -3,6 +3,7 @@ name = "each"
 version = "0.1.0"
 edition = "2021"
 description = "Run a shell command for each item from stdin with rich placeholders"
+license = "MIT"
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
